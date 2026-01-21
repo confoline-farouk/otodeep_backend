@@ -1,0 +1,1492 @@
+================================================================================
+                    ARCHITECTURE ET EXPLICATION DU PROJET
+                    FastAPI + Vertica Database - Password Reset
+================================================================================
+
+TABLE DES MATIÈRES
+==================
+1. Vue d'ensemble de l'architecture
+2. Pourquoi pas d'ORM (Object-Relational Mapping)
+3. Structure des fichiers et explication ligne par ligne
+4. Gestion des IDs (UUID vs Auto-increment)
+5. Flux de données
+6. Améliorations possibles
+7. Conclusion
+
+================================================================================
+1. VUE D'ENSEMBLE DE L'ARCHITECTURE
+================================================================================
+
+Ce projet utilise une architecture en couches avec FastAPI comme framework web
+et Vertica comme base de données. Contrairement aux projets classiques qui
+utilisent SQLAlchemy ORM, ce projet utilise du SQL brut avec vertica-python.
+
+ARCHITECTURE EN COUCHES:
+------------------------
+┌─────────────────────────────────────────────────────────────┐
+│  main.py (FastAPI Application)                              │
+│  - Définit les endpoints API                                │
+│  - Gère la logique métier                                   │
+│  - Validation des données avec Pydantic                     │
+└───────────────────────┬─────────────────────────────────────┘
+                        │
+                        ▼
+┌─────────────────────────────────────────────────────────────┐
+│  vertica_helpers.py (Couche d'abstraction SQL)              │
+│  - Fonctions réutilisables pour les requêtes SQL            │
+│  - Encapsule la logique d'accès à la base de données        │
+│  - Retourne des dictionnaires Python                         │
+└───────────────────────┬─────────────────────────────────────┘
+                        │
+                        ▼
+┌─────────────────────────────────────────────────────────────┐
+│  vertica_connection.py (Gestion des connexions)             │
+│  - Context manager pour les connexions Vertica               │
+│  - Gestion automatique des transactions (commit/rollback)   │
+│  - Configuration depuis DATABASE_URL                        │
+└───────────────────────┬─────────────────────────────────────┘
+                        │
+                        ▼
+┌─────────────────────────────────────────────────────────────┐
+│  Vertica Database (od_idm schema)                           │
+│  - Tables: oto_idm_user, oto_idm_activities, etc.          │
+│  - Utilise UUID comme clés primaires                        │
+│  - Timestamps en format Unix (Integer)                      │
+└─────────────────────────────────────────────────────────────┘
+
+AUTRES COUCHES:
+---------------
+- utils/ : Fonctions utilitaires (password, token, email)
+- schemas/ : Modèles Pydantic pour validation des données
+- models/ : Documentation du schéma de base de données (non utilisés pour ORM)
+
+================================================================================
+2. POURQUOI PAS D'ORM (OBJECT-RELATIONAL MAPPING)
+================================================================================
+
+PROBLÈMES AVEC ORM ET VERTICA:
+-------------------------------
+1. Compatibilité limitée:
+   - vertica-sqlalchemy existe mais n'est pas aussi stable que pour PostgreSQL
+   - Le dialecte Vertica pour SQLAlchemy a des problèmes de compatibilité
+   - Certaines fonctionnalités SQLAlchemy ne fonctionnent pas correctement
+
+2. Performance:
+   - L'ORM ajoute une couche d'abstraction qui peut ralentir les requêtes
+   - Vertica est optimisé pour les requêtes SQL analytiques complexes
+   - Le SQL brut donne un contrôle total sur les requêtes
+
+3. Simplicité:
+   - Pas besoin d'apprendre la syntaxe ORM spécifique à Vertica
+   - Le SQL brut est plus direct et facile à déboguer
+   - Moins de dépendances et de complexité
+
+AVANTAGES DU SQL BRUT:
+----------------------
+1. Contrôle total sur les requêtes SQL
+2. Compatibilité native avec Vertica via vertica-python
+3. Performance optimale (pas de surcharge ORM)
+4. Débogage plus facile (on voit exactement le SQL exécuté)
+5. Flexibilité pour requêtes complexes
+
+INCONVÉNIENTS DU SQL BRUT:
+---------------------------
+1. Plus de code répétitif (mais résolu avec vertica_helpers.py)
+2. Pas de validation automatique des types
+3. Gestion manuelle des transactions (mais résolu avec context manager)
+
+CONCLUSION:
+-----------
+Pour Vertica, le SQL brut avec vertica-python est la meilleure approche car:
+- Compatibilité native et stable
+- Performance optimale
+- Contrôle total sur les requêtes
+- Architecture plus simple et maintenable
+
+================================================================================
+3. STRUCTURE DES FICHIERS ET EXPLICATION LIGNE PAR LIGNE
+================================================================================
+
+───────────────────────────────────────────────────────────────────────────────
+FICHIER: main.py
+───────────────────────────────────────────────────────────────────────────────
+
+LIGNE 1-3: Imports FastAPI
+---------------------------
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from dotenv import load_dotenv
+
+- FastAPI: Framework web moderne et rapide pour créer des APIs REST
+- HTTPException: Pour lever des exceptions HTTP avec codes de statut
+- CORSMiddleware: Pour permettre les requêtes cross-origin depuis le frontend
+- load_dotenv: Pour charger les variables d'environnement depuis .env
+
+LIGNE 5-6: Chargement des variables d'environnement
+----------------------------------------------------
+load_dotenv()
+
+- Charge toutes les variables depuis le fichier .env
+- Permet d'utiliser os.getenv() pour accéder aux variables
+
+LIGNE 8-14: Import des helpers Vertica
+---------------------------------------
+from vertica_helpers import (
+    get_user_by_email, get_user_by_id, update_user_password,
+    create_activity, get_last_failed_attempts, lock_user,
+    get_reset_link_by_key, delete_expired_reset_links, create_reset_link,
+    delete_reset_link, create_password_reset_entry, create_update_audit_entry
+)
+
+- Importe toutes les fonctions helper pour interagir avec la base de données
+- Ces fonctions encapsulent le SQL brut dans vertica_helpers.py
+- Permet d'utiliser des noms de fonctions clairs au lieu de SQL direct
+
+LIGNE 15-17: Import des utilitaires
+------------------------------------
+from utils.password import verify_password, hash_password
+from utils.token import generate_reset_key_base64, get_unix_timestamp, get_token_expiry_unix, is_token_expired_unix
+from utils.email import send_password_reset_email
+
+- password: Fonctions pour encoder/vérifier les mots de passe (Base64)
+- token: Fonctions pour générer et valider les tokens de reset
+- email: Fonction pour envoyer les emails de reset
+
+LIGNE 20-22: Import des schémas Pydantic
+-----------------------------------------
+from schemas.auth import LoginRequest
+from schemas.password_reset import ForgotPasswordRequest, ResetPasswordRequest, ResetPasswordResponse
+
+- Pydantic: Bibliothèque pour validation et sérialisation de données
+- LoginRequest: Modèle pour valider les données de login (email, password)
+- ForgotPasswordRequest: Modèle pour valider l'email de reset
+- ResetPasswordRequest: Modèle pour valider token + nouveau mot de passe
+- ResetPasswordResponse: Modèle pour la réponse de reset
+
+LIGNE 27: Création de l'application FastAPI
+---------------------------------------------
+app = FastAPI()
+
+- Crée une instance de l'application FastAPI
+- Cette instance sera utilisée pour définir les routes et middlewares
+
+LIGNE 32-41: Configuration CORS
+---------------------------------
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+- CORS (Cross-Origin Resource Sharing): Permet au frontend (Next.js sur port 3000)
+  de faire des requêtes vers l'API backend
+- allow_origins: Liste des origines autorisées (frontend)
+- allow_credentials: Permet l'envoi de cookies/credentials
+- allow_methods=["*"]: Autorise tous les méthodes HTTP (GET, POST, etc.)
+- allow_headers=["*"]: Autorise tous les headers HTTP
+
+LIGNE 46-50: Événement de démarrage
+------------------------------------
+@app.on_event("startup")
+def startup():
+    # Les tables sont créées avec create_vertica_tables.py
+    pass
+
+- Événement déclenché au démarrage du serveur
+- Actuellement vide car les tables sont créées manuellement avec create_vertica_tables.py
+- Pourrait être utilisé pour initialiser des connexions, charger des données, etc.
+
+LIGNE 55-57: Route racine
+--------------------------
+@app.get("/")
+def root():
+    return {"message": "API is running"}
+
+- Route GET sur "/" pour vérifier que l'API fonctionne
+- Retourne un message simple en JSON
+
+LIGNE 59-94: Endpoint POST /login
+----------------------------------
+@app.post("/login")
+def login(data: LoginRequest):
+    """Login endpoint utilisant vertica-python directement"""
+    
+    # LIGNE 64: Récupérer l'utilisateur par email
+    user = get_user_by_email(data.email)
+    
+    # LIGNE 67-68: Vérifier si l'utilisateur existe
+    if not user:
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+    
+    # LIGNE 71-72: Vérifier si le compte est verrouillé
+    if user.get('user_is_locked'):
+        raise HTTPException(status_code=403, detail="Account is locked")
+    
+    # LIGNE 75: Vérifier le mot de passe
+    if not verify_password(data.password, user['user_password']):
+        # LIGNE 77: Enregistrer l'échec de connexion
+        create_activity(user['id'], "failed")
+        
+        # LIGNE 80: Récupérer les 3 dernières tentatives échouées
+        last_failed = get_last_failed_attempts(user['id'], 3)
+        
+        # LIGNE 83-84: Verrouiller le compte si 3 échecs consécutifs
+        if len(last_failed) >= 3:
+            lock_user(user['id'])
+        
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+    
+    # LIGNE 89: Enregistrer le succès de connexion
+    create_activity(user['id'], "success")
+    
+    # LIGNE 91-94: Retourner le succès avec l'ID utilisateur
+    return {"success": True, "user_id": user['id']}
+
+EXPLICATION DU FLUX LOGIN:
+- Reçoit email et password via LoginRequest (validé par Pydantic)
+- Cherche l'utilisateur dans la base avec get_user_by_email()
+- Vérifie si le compte existe et n'est pas verrouillé
+- Vérifie le mot de passe avec verify_password() (compare Base64)
+- En cas d'échec: enregistre l'activité "failed", vérifie les 3 derniers échecs,
+  verrouille si nécessaire
+- En cas de succès: enregistre l'activité "success" et retourne user_id
+
+LIGNE 97-140: Endpoint POST /forgot-password
+--------------------------------------------
+@app.post("/forgot-password", response_model=ResetPasswordResponse)
+def forgot_password(data: ForgotPasswordRequest):
+    """
+    Request a password reset. Sends an email with a reset link.
+    Stores reset link in oto_idm_password_reset_link table.
+    """
+    
+    # LIGNE 104: Chercher l'utilisateur par email
+    user = get_user_by_email(data.email)
+    
+    # LIGNE 107-111: Toujours retourner succès (sécurité: ne pas révéler si email existe)
+    if not user:
+        return ResetPasswordResponse(
+            success=True,
+            message="If an account with that email exists, a password reset link has been sent."
+        )
+    
+    # LIGNE 114: Récupérer la durée d'expiration depuis .env (défaut: 15 minutes)
+    expiry_minutes = int(os.getenv("RESET_TOKEN_EXPIRY_MINUTES", "15"))
+    
+    # LIGNE 117: Générer une clé de reset en Base64
+    reset_key_base64 = generate_reset_key_base64()
+    
+    # LIGNE 120: Obtenir le timestamp Unix actuel
+    current_time = get_unix_timestamp()
+    
+    # LIGNE 123-124: Supprimer les liens de reset expirés pour cet utilisateur
+    expiry_time = current_time - (expiry_minutes * 60)
+    delete_expired_reset_links(user['id'], expiry_time)
+    
+    # LIGNE 127: Créer un nouveau lien de reset dans la table
+    create_reset_link(user['id'], current_time, reset_key_base64)
+    
+    # LIGNE 130-135: Envoyer l'email avec le lien de reset
+    try:
+        send_password_reset_email(user['user_primary_email'], reset_key_base64)
+    except Exception as e:
+        print(f"Error sending password reset email: {e}")
+        # Toujours retourner succès pour la sécurité
+    
+    # LIGNE 137-140: Retourner la réponse de succès
+    return ResetPasswordResponse(
+        success=True,
+        message="If an account with that email exists, a password reset link has been sent."
+    )
+
+EXPLICATION DU FLUX FORGOT PASSWORD:
+- Reçoit email via ForgotPasswordRequest (validé par Pydantic EmailStr)
+- Cherche l'utilisateur (mais ne révèle jamais si l'email existe ou non)
+- Génère un token sécurisé en Base64
+- Supprime les anciens liens expirés
+- Crée un nouveau lien dans oto_idm_password_reset_link
+- Envoie un email avec le lien
+- Retourne toujours succès (même si email n'existe pas) pour la sécurité
+
+LIGNE 143-202: Endpoint POST /reset-password
+---------------------------------------------
+@app.post("/reset-password", response_model=ResetPasswordResponse)
+def reset_password(data: ResetPasswordRequest):
+    """
+    Reset password using a valid token.
+    Updates oto_idm_user, creates entries in oto_idm_password_reset and oto_idm_update_audit.
+    """
+    
+    # LIGNE 150: Chercher le lien de reset par token
+    reset_link = get_reset_link_by_key(data.token)
+    
+    # LIGNE 153-157: Vérifier si le lien existe
+    if not reset_link:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid or expired reset token"
+        )
+    
+    # LIGNE 160: Récupérer la durée d'expiration
+    expiry_minutes = int(os.getenv("RESET_TOKEN_EXPIRY_MINUTES", "15"))
+    
+    # LIGNE 163-170: Vérifier si le token est expiré (15 minutes)
+    expiry_time = reset_link['password_reset_time'] + (expiry_minutes * 60)
+    if is_token_expired_unix(expiry_time):
+        delete_reset_link(data.token)
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid or expired reset token"
+        )
+    
+    # LIGNE 173: Récupérer l'utilisateur par UUID
+    user = get_user_by_id(reset_link['login_uuid'])
+    
+    # LIGNE 175-179: Vérifier si l'utilisateur existe
+    if not user:
+        raise HTTPException(
+            status_code=404,
+            detail="User account not found"
+        )
+    
+    # LIGNE 182: Encoder le nouveau mot de passe en Base64
+    encoded_password = hash_password(data.new_password)
+    
+    # LIGNE 185: Encoder aussi pour la table oto_idm_password_reset (historique)
+    password_new_value_base64 = base64.b64encode(data.new_password.encode('utf-8')).decode('utf-8')
+    
+    # LIGNE 188: Obtenir le timestamp actuel
+    current_time = get_unix_timestamp()
+    
+    # LIGNE 191: Mettre à jour le mot de passe et déverrouiller le compte
+    update_user_password(user['id'], encoded_password, current_time)
+    
+    # LIGNE 194: Créer une entrée dans l'historique des resets
+    create_password_reset_entry(user['id'], current_time, password_new_value_base64)
+    
+    # LIGNE 197: Créer une entrée d'audit (action 1 = Password Reset)
+    create_update_audit_entry(user['id'], 1, current_time)
+    
+    # LIGNE 199-202: Retourner le succès
+    return ResetPasswordResponse(
+        success=True,
+        message="Password has been reset successfully"
+    )
+
+EXPLICATION DU FLUX RESET PASSWORD:
+- Reçoit token et new_password via ResetPasswordRequest
+- Cherche le lien de reset par token dans oto_idm_password_reset_link
+- Vérifie si le token existe et n'est pas expiré (15 minutes)
+- Récupère l'utilisateur associé
+- Encode le nouveau mot de passe en Base64
+- Met à jour le mot de passe dans oto_idm_user (et déverrouille le compte)
+- Crée une entrée dans oto_idm_password_reset (historique)
+- Crée une entrée dans oto_idm_update_audit (audit trail)
+- Retourne succès
+
+───────────────────────────────────────────────────────────────────────────────
+FICHIER: vertica_connection.py
+───────────────────────────────────────────────────────────────────────────────
+
+Ce fichier gère toutes les connexions à la base de données Vertica.
+
+LIGNE 1-8: Imports
+-------------------
+"""
+Module pour gérer les connexions Vertica directement avec vertica-python
+"""
+import vertica_python
+from urllib.parse import urlparse
+import os
+from dotenv import load_dotenv
+from contextlib import contextmanager
+
+- vertica_python: Driver natif Python pour Vertica
+- urlparse: Pour parser l'URL de connexion depuis DATABASE_URL
+- os: Pour accéder aux variables d'environnement
+- load_dotenv: Pour charger .env
+- contextmanager: Décorateur pour créer un context manager Python
+
+LIGNE 10: Chargement des variables d'environnement
+---------------------------------------------------
+load_dotenv()
+
+- Charge les variables depuis .env
+
+LIGNE 12-13: Parsing de DATABASE_URL
+-------------------------------------
+DATABASE_URL = os.getenv("DATABASE_URL")
+parsed = urlparse(DATABASE_URL)
+
+- Récupère DATABASE_URL depuis .env (format: vertica://user:pass@host:port/db)
+- Parse l'URL pour extraire host, port, user, password, database
+
+LIGNE 15-24: Configuration Vertica
+------------------------------------
+VERTICA_CONFIG = {
+    'host': parsed.hostname,        # Adresse du serveur Vertica
+    'port': parsed.port or 5433,     # Port (défaut: 5433)
+    'user': parsed.username,         # Nom d'utilisateur
+    'password': parsed.password,     # Mot de passe
+    'database': parsed.path.lstrip('/'),  # Nom de la base de données
+    'autocommit': False,             # Transactions manuelles (commit/rollback)
+    'tlsmode': 'disable'             # Désactiver TLS (pour développement)
+}
+
+- Dictionnaire de configuration pour vertica-python
+- autocommit=False: On gère les transactions manuellement
+- tlsmode='disable': Pas de chiffrement TLS (à activer en production)
+
+LIGNE 26-48: Context Manager get_vertica_connection()
+------------------------------------------------------
+@contextmanager
+def get_vertica_connection():
+    """Context manager pour obtenir une connexion Vertica"""
+    conn = None
+    try:
+        # LIGNE 31: Créer la connexion
+        conn = vertica_python.connect(**VERTICA_CONFIG)
+        
+        # LIGNE 32: Yielder la connexion (permet d'utiliser avec "with")
+        yield conn
+        
+        # LIGNE 34-38: Commit automatique en cas de succès
+        try:
+            conn.commit()
+        except Exception:
+            pass  # Ignorer si pas de transaction
+        
+    except Exception:
+        # LIGNE 40-44: Rollback automatique en cas d'erreur
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise  # Re-lancer l'exception
+        
+    finally:
+        # LIGNE 47-48: Fermer la connexion dans tous les cas
+        if conn:
+            conn.close()
+
+EXPLICATION DU CONTEXT MANAGER:
+- @contextmanager: Décorateur qui transforme la fonction en context manager
+- Permet d'utiliser: "with get_vertica_connection() as conn: ..."
+- Gère automatiquement:
+  * Création de la connexion
+  * Commit en cas de succès
+  * Rollback en cas d'erreur
+  * Fermeture de la connexion
+- Garantit que la connexion est toujours fermée, même en cas d'erreur
+
+AVANTAGES:
+- Pas besoin de gérer manuellement commit/rollback/close
+- Code plus propre et sécurisé
+- Évite les fuites de connexions
+
+───────────────────────────────────────────────────────────────────────────────
+FICHIER: vertica_helpers.py
+───────────────────────────────────────────────────────────────────────────────
+
+Ce fichier contient toutes les fonctions helper pour interagir avec la base de
+données. Il encapsule le SQL brut dans des fonctions réutilisables.
+
+LIGNE 1-5: Imports
+-------------------
+"""
+Fonctions helper pour faciliter les requêtes Vertica
+"""
+import uuid
+from vertica_connection import get_vertica_connection
+
+- uuid: Pour générer des UUID pour les IDs
+- get_vertica_connection: Le context manager pour les connexions
+
+LIGNE 7-13: Fonction dict_fetchone()
+-------------------------------------
+def dict_fetchone(cursor):
+    """Convertir une ligne de résultat en dictionnaire"""
+    columns = [desc[0] for desc in cursor.description] if cursor.description else []
+    row = cursor.fetchone()
+    if row:
+        return dict(zip(columns, row))
+    return None
+
+- Convertit une ligne de résultat SQL en dictionnaire Python
+- cursor.description: Liste des noms de colonnes
+- cursor.fetchone(): Récupère une ligne (tuple)
+- dict(zip(columns, row)): Combine colonnes et valeurs en dictionnaire
+- Retourne None si pas de résultat
+
+EXEMPLE:
+- Résultat SQL: ('123', 'test@test.com', 'password123')
+- Colonnes: ['id', 'email', 'password']
+- Résultat: {'id': '123', 'email': 'test@test.com', 'password': 'password123'}
+
+LIGNE 15-19: Fonction dict_fetchall()
+--------------------------------------
+def dict_fetchall(cursor):
+    """Convertir toutes les lignes de résultat en liste de dictionnaires"""
+    columns = [desc[0] for desc in cursor.description] if cursor.description else []
+    rows = cursor.fetchall()
+    return [dict(zip(columns, row)) for row in rows]
+
+- Même principe que dict_fetchone() mais pour plusieurs lignes
+- Retourne une liste de dictionnaires
+
+LIGNE 21-29: Fonction get_user_by_email()
+------------------------------------------
+def get_user_by_email(email: str):
+    """Récupérer un utilisateur par email"""
+    with get_vertica_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT * FROM od_idm.oto_idm_user WHERE user_primary_email = %s",
+            (email,)
+        )
+        return dict_fetchone(cursor)
+
+- Utilise le context manager pour la connexion
+- Crée un cursor pour exécuter la requête
+- %s: Placeholder pour éviter les injections SQL (paramètre sécurisé)
+- (email,): Tuple avec l'email (la virgule est importante pour un tuple à 1 élément)
+- Retourne un dictionnaire ou None
+
+LIGNE 31-39: Fonction get_user_by_id()
+---------------------------------------
+def get_user_by_id(user_id: str):
+    """Récupérer un utilisateur par ID"""
+    with get_vertica_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT * FROM od_idm.oto_idm_user WHERE id = %s",
+            (user_id,)
+        )
+        return dict_fetchone(cursor)
+
+- Même principe que get_user_by_email() mais avec UUID
+
+LIGNE 41-53: Fonction update_user_password()
+---------------------------------------------
+def update_user_password(user_id: str, new_password: str, update_time: int):
+    """Mettre à jour le mot de passe d'un utilisateur"""
+    with get_vertica_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            UPDATE od_idm.oto_idm_user 
+            SET user_password = %s, user_update_time = %s, user_is_locked = FALSE
+            WHERE id = %s
+            """,
+            (new_password, update_time, user_id)
+        )
+        conn.commit()
+
+- UPDATE: Requête SQL pour modifier des données
+- Met à jour: password, update_time, et déverrouille le compte (user_is_locked = FALSE)
+- conn.commit(): Valide la transaction (nécessaire car autocommit=False)
+
+LIGNE 55-66: Fonction create_activity()
+----------------------------------------
+def create_activity(login_uuid: str, login_state: str):
+    """Créer une activité de connexion"""
+    with get_vertica_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            INSERT INTO od_idm.oto_idm_activities (id, login_uuid, login_state)
+            VALUES (%s, %s, %s)
+            """,
+            (str(uuid.uuid4()), login_uuid, login_state)
+        )
+        conn.commit()
+
+- INSERT: Requête SQL pour insérer des données
+- str(uuid.uuid4()): Génère un UUID unique pour l'ID
+- login_state: "success" ou "failed"
+
+LIGNE 68-81: Fonction get_last_failed_attempts()
+-------------------------------------------------
+def get_last_failed_attempts(login_uuid: str, limit: int = 3):
+    """Récupérer les dernières tentatives échouées"""
+    with get_vertica_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT * FROM od_idm.oto_idm_activities 
+            WHERE login_uuid = %s AND login_state = 'failed'
+            ORDER BY login_time DESC
+            LIMIT %s
+            """,
+            (login_uuid, limit)
+        )
+        return dict_fetchall(cursor)
+
+- SELECT avec WHERE: Filtre les activités échouées
+- ORDER BY login_time DESC: Trie par date décroissante (plus récent en premier)
+- LIMIT: Limite le nombre de résultats (défaut: 3)
+- Retourne une liste de dictionnaires
+
+LIGNE 83-91: Fonction lock_user()
+-----------------------------------
+def lock_user(user_id: str):
+    """Verrouiller un compte utilisateur"""
+    with get_vertica_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "UPDATE od_idm.oto_idm_user SET user_is_locked = TRUE WHERE id = %s",
+            (user_id,)
+        )
+        conn.commit()
+
+- Met user_is_locked à TRUE pour verrouiller le compte
+
+LIGNE 93-101: Fonction get_reset_link_by_key()
+----------------------------------------------
+def get_reset_link_by_key(reset_key: str):
+    """Récupérer un lien de reset par sa clé"""
+    with get_vertica_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT * FROM od_idm.oto_idm_password_reset_link WHERE password_reset_key = %s",
+            (reset_key,)
+        )
+        return dict_fetchone(cursor)
+
+- Cherche un lien de reset par sa clé unique (Base64 token)
+
+LIGNE 103-114: Fonction delete_expired_reset_links()
+----------------------------------------------------
+def delete_expired_reset_links(login_uuid: str, expiry_time: int):
+    """Supprimer les liens de reset expirés"""
+    with get_vertica_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            DELETE FROM od_idm.oto_idm_password_reset_link 
+            WHERE login_uuid = %s AND password_reset_time < %s
+            """,
+            (login_uuid, expiry_time)
+        )
+        conn.commit()
+
+- DELETE: Supprime les liens expirés
+- password_reset_time < expiry_time: Supprime ceux créés avant expiry_time
+
+LIGNE 116-127: Fonction create_reset_link()
+--------------------------------------------
+def create_reset_link(login_uuid: str, reset_time: int, reset_key: str):
+    """Créer un nouveau lien de reset"""
+    with get_vertica_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            INSERT INTO od_idm.oto_idm_password_reset_link (id, login_uuid, password_reset_time, password_reset_key)
+            VALUES (%s, %s, %s, %s)
+            """,
+            (str(uuid.uuid4()), login_uuid, reset_time, reset_key)
+        )
+        conn.commit()
+
+- Crée un nouveau lien de reset avec UUID généré
+
+LIGNE 129-137: Fonction delete_reset_link()
+---------------------------------------------
+def delete_reset_link(reset_key: str):
+    """Supprimer un lien de reset"""
+    with get_vertica_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "DELETE FROM od_idm.oto_idm_password_reset_link WHERE password_reset_key = %s",
+            (reset_key,)
+        )
+        conn.commit()
+
+- Supprime un lien de reset spécifique
+
+LIGNE 139-150: Fonction create_password_reset_entry()
+------------------------------------------------------
+def create_password_reset_entry(login_uuid: str, reset_time: int, new_password: str):
+    """Créer une entrée dans oto_idm_password_reset"""
+    with get_vertica_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            INSERT INTO od_idm.oto_idm_password_reset (id, login_uuid, password_reset_time, password_new_value)
+            VALUES (%s, %s, %s, %s)
+            """,
+            (str(uuid.uuid4()), login_uuid, reset_time, new_password)
+        )
+        conn.commit()
+
+- Crée une entrée dans l'historique des resets de mot de passe
+
+LIGNE 152-163: Fonction create_update_audit_entry()
+----------------------------------------------------
+def create_update_audit_entry(login_uuid: str, update_action: int, update_time: int):
+    """Créer une entrée dans oto_idm_update_audit"""
+    with get_vertica_python.connect(**VERTICA_CONFIG) as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            INSERT INTO od_idm.oto_idm_update_audit (id, login_uuid, update_action, update_time)
+            VALUES (%s, %s, %s, %s)
+            """,
+            (str(uuid.uuid4()), login_uuid, update_action, update_time)
+        )
+        conn.commit()
+
+- Crée une entrée d'audit (update_action=1 pour Password Reset)
+
+LIGNE 165-185: Fonction create_user()
+--------------------------------------
+def create_user(email: str, password: str, create_time: int = None, update_time: int = None):
+    """Créer un nouvel utilisateur"""
+    import time
+    if create_time is None:
+        create_time = int(time.time())
+    if update_time is None:
+        update_time = int(time.time())
+    
+    with get_vertica_connection() as conn:
+        cursor = conn.cursor()
+        user_id = str(uuid.uuid4())
+        cursor.execute(
+            """
+            INSERT INTO od_idm.oto_idm_user 
+            (id, user_primary_email, user_password, user_is_locked, user_create_time, user_update_time)
+            VALUES (%s, %s, %s, FALSE, %s, %s)
+            """,
+            (user_id, email, password, create_time, update_time)
+        )
+        conn.commit()
+        return user_id
+
+- Crée un nouvel utilisateur
+- Génère un UUID pour l'ID
+- Utilise le timestamp actuel si non fourni
+- Retourne l'ID de l'utilisateur créé
+
+───────────────────────────────────────────────────────────────────────────────
+FICHIER: utils/password.py
+───────────────────────────────────────────────────────────────────────────────
+
+LIGNE 1: Import base64
+-----------------------
+import base64
+
+- Module Python standard pour encoder/décoder en Base64
+
+LIGNE 4-14: Fonction hash_password()
+------------------------------------
+def hash_password(password: str) -> str:
+    """
+    Encode a password to Base64 for storage.
+    """
+    return base64.b64encode(password.encode('utf-8')).decode('utf-8')
+
+- password.encode('utf-8'): Convertit la string en bytes
+- base64.b64encode(): Encode les bytes en Base64
+- .decode('utf-8'): Convertit les bytes Base64 en string
+- Retourne le mot de passe encodé en Base64
+
+EXEMPLE:
+- Input: "farouk123"
+- Output: "ZmFyb3VrMTIz"
+
+IMPORTANT: Base64 n'est PAS un chiffrement, c'est juste un encodage réversible.
+Pour la production, utiliser bcrypt ou argon2.
+
+LIGNE 17-33: Fonction verify_password()
+----------------------------------------
+def verify_password(plain_password: str, base64_encoded_password: str) -> bool:
+    """
+    Verify a plain password against a Base64 encoded password.
+    """
+    try:
+        decoded_password = base64.b64decode(base64_encoded_password.encode('utf-8')).decode('utf-8')
+        return plain_password == decoded_password
+    except Exception:
+        return False
+
+- Décode le mot de passe Base64
+- Compare avec le mot de passe en clair
+- Retourne True si match, False sinon
+- Gère les exceptions (retourne False si erreur de décodage)
+
+───────────────────────────────────────────────────────────────────────────────
+FICHIER: utils/token.py
+───────────────────────────────────────────────────────────────────────────────
+
+LIGNE 1-3: Imports
+-------------------
+import secrets
+import base64
+import time
+
+- secrets: Module Python pour générer des tokens sécurisés
+- base64: Pour encoder les tokens
+- time: Pour les timestamps Unix
+
+LIGNE 6-13: Fonction generate_reset_token()
+---------------------------------------------
+def generate_reset_token() -> str:
+    """
+    Generate a secure, URL-safe token for password reset.
+    """
+    return secrets.token_urlsafe(32)
+
+- secrets.token_urlsafe(32): Génère 32 bytes aléatoires encodés en URL-safe Base64
+- Retourne un token sécurisé (ex: "abc123...xyz")
+
+LIGNE 16-24: Fonction generate_reset_key_base64()
+---------------------------------------------------
+def generate_reset_key_base64() -> str:
+    """
+    Generate a secure token and encode it in Base64.
+    """
+    token = secrets.token_urlsafe(32)
+    return base64.b64encode(token.encode('utf-8')).decode('utf-8')
+
+- Génère un token sécurisé puis l'encode en Base64
+- Double encodage pour plus de sécurité
+
+LIGNE 27-34: Fonction get_unix_timestamp()
+-------------------------------------------
+def get_unix_timestamp() -> int:
+    """
+    Get current Unix timestamp.
+    """
+    return int(time.time())
+
+- time.time(): Retourne le timestamp en secondes depuis 1970-01-01 (float)
+- int(): Convertit en entier (secondes)
+- Utilisé pour stocker les dates dans la base (Integer au lieu de DateTime)
+
+LIGNE 37-47: Fonction get_token_expiry_unix()
+----------------------------------------------
+def get_token_expiry_unix(minutes: int = 15) -> int:
+    """
+    Calculate the expiration time for a token as Unix timestamp.
+    """
+    return int(time.time()) + (minutes * 60)
+
+- Calcule le timestamp d'expiration
+- minutes * 60: Convertit minutes en secondes
+- Retourne timestamp actuel + durée
+
+LIGNE 50-60: Fonction is_token_expired_unix()
+----------------------------------------------
+def is_token_expired_unix(expires_at_unix: int) -> bool:
+    """
+    Check if a token has expired using Unix timestamp.
+    """
+    return time.time() > expires_at_unix
+
+- Compare le timestamp actuel avec l'expiration
+- Retourne True si expiré, False sinon
+
+───────────────────────────────────────────────────────────────────────────────
+FICHIER: utils/email.py
+───────────────────────────────────────────────────────────────────────────────
+
+LIGNE 1-7: Imports
+-------------------
+import smtplib
+import os
+from email.mime.text import MIMEText
+from email.mime.multipart import MIMEMultipart
+from dotenv import load_dotenv
+
+- smtplib: Module Python standard pour envoyer des emails via SMTP
+- MIMEText: Pour créer des emails texte
+- MIMEMultipart: Pour créer des emails HTML + texte
+
+LIGNE 10-123: Fonction send_password_reset_email()
+---------------------------------------------------
+def send_password_reset_email(email: str, reset_token: str) -> bool:
+    """
+    Send a password reset email to the user.
+    """
+    
+    # LIGNE 22-28: Récupérer la configuration SMTP depuis .env
+    smtp_host = os.getenv("SMTP_HOST")
+    smtp_port = int(os.getenv("SMTP_PORT", "587"))
+    smtp_user = os.getenv("SMTP_USER")
+    smtp_password = os.getenv("SMTP_PASSWORD")
+    smtp_from_email = os.getenv("SMTP_FROM_EMAIL", smtp_user)
+    frontend_url = os.getenv("FRONTEND_URL", "http://localhost:3000")
+    expiry_minutes = int(os.getenv("RESET_TOKEN_EXPIRY_MINUTES", "15"))
+    
+    # LIGNE 30-31: Vérifier que la configuration est complète
+    if not all([smtp_host, smtp_user, smtp_password]):
+        raise ValueError("SMTP configuration is incomplete. Please check your .env file.")
+    
+    # LIGNE 34-35: Construire le lien de reset
+    frontend_url = frontend_url.rstrip('/')
+    reset_link = f"{frontend_url}/reset-password?token={reset_token}"
+    
+    # LIGNE 38-41: Créer le message email
+    msg = MIMEMultipart("alternative")
+    msg["Subject"] = "Password Reset Request"
+    msg["From"] = smtp_from_email
+    msg["To"] = email
+    
+    # LIGNE 44-90: Créer le corps HTML de l'email
+    html_body = f"""
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <meta charset="utf-8">
+        <style>
+            body {{ font-family: Arial, sans-serif; }}
+            .button {{ background-color: #007bff; color: white; }}
+        </style>
+    </head>
+    <body>
+        <div class="container">
+            <h2>Password Reset Request</h2>
+            <p>Hello,</p>
+            <p>You have requested to reset your password. Click the button below:</p>
+            <p style="text-align: center;">
+                <a href="{reset_link}" class="button">Reset My Password</a>
+            </p>
+            <p><strong>This link will expire in {expiry_minutes} minutes.</strong></p>
+        </div>
+    </body>
+    </html>
+    """
+    
+    # LIGNE 93-108: Créer le corps texte de l'email (fallback)
+    text_body = f"""
+    Password Reset Request
+    
+    Hello,
+    
+    You have requested to reset your password. Use the link below:
+    
+    {reset_link}
+    
+    This link will expire in {expiry_minutes} minutes.
+    """
+    
+    # LIGNE 111-112: Attacher les deux versions (HTML et texte)
+    msg.attach(MIMEText(text_body, "plain"))
+    msg.attach(MIMEText(html_body, "html"))
+    
+    # LIGNE 114-123: Envoyer l'email via SMTP
+    try:
+        with smtplib.SMTP(smtp_host, smtp_port) as server:
+            server.starttls()  # Activer TLS pour la sécurité
+            server.login(smtp_user, smtp_password)
+            server.send_message(msg)
+        return True
+    except Exception as e:
+        print(f"Error sending email: {e}")
+        return False
+
+───────────────────────────────────────────────────────────────────────────────
+FICHIER: schemas/auth.py
+───────────────────────────────────────────────────────────────────────────────
+
+LIGNE 1: Import Pydantic
+-------------------------
+from pydantic import BaseModel
+
+- BaseModel: Classe de base Pydantic pour créer des modèles de validation
+
+LIGNE 3-5: Classe LoginRequest
+--------------------------------
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
+- Modèle Pydantic pour valider les données de login
+- email: String (pas de validation spéciale)
+- password: String
+- FastAPI utilise automatiquement ce modèle pour valider les requêtes POST
+
+───────────────────────────────────────────────────────────────────────────────
+FICHIER: schemas/password_reset.py
+───────────────────────────────────────────────────────────────────────────────
+
+LIGNE 1: Import Pydantic
+-------------------------
+from pydantic import BaseModel, EmailStr
+
+- EmailStr: Type Pydantic qui valide automatiquement le format email
+
+LIGNE 4-5: Classe ForgotPasswordRequest
+-----------------------------------------
+class ForgotPasswordRequest(BaseModel):
+    email: EmailStr
+
+- email: EmailStr valide automatiquement que c'est un email valide
+
+LIGNE 8-10: Classe ResetPasswordRequest
+-----------------------------------------
+class ResetPasswordRequest(BaseModel):
+    token: str
+    new_password: str
+
+- token: Le token de reset (Base64)
+- new_password: Le nouveau mot de passe
+
+LIGNE 13-15: Classe ResetPasswordResponse
+------------------------------------------
+class ResetPasswordResponse(BaseModel):
+    success: bool
+    message: str
+
+- Modèle pour la réponse de l'API
+- success: True/False
+- message: Message descriptif
+
+───────────────────────────────────────────────────────────────────────────────
+FICHIER: models/*.py
+───────────────────────────────────────────────────────────────────────────────
+
+Ces fichiers contiennent uniquement de la documentation du schéma de base de
+données. Ils ne sont PAS utilisés pour les requêtes (pas d'ORM).
+
+EXEMPLE: models/user.py
+------------------------
+class OtoIDMUser:
+    """
+    User model documentation
+    
+    Table: od_idm.oto_idm_user
+    Primary Key: id (UUID)
+    """
+    
+    # id: UUID PRIMARY KEY
+    # user_primary_email: VARCHAR(100) UNIQUE NOT NULL
+    # ...
+
+- Classe vide (pass) avec seulement des commentaires
+- Sert de documentation pour comprendre la structure de la table
+- Les vraies requêtes sont dans vertica_helpers.py
+
+───────────────────────────────────────────────────────────────────────────────
+FICHIER: create_vertica_tables.py
+───────────────────────────────────────────────────────────────────────────────
+
+Script standalone pour créer toutes les tables dans Vertica.
+
+LIGNE 25-107: Fonction create_tables()
+----------------------------------------
+def create_tables():
+    """Créer toutes les tables dans le schéma od_idm"""
+    conn = vertica_python.connect(**vertica_config)
+    cursor = conn.cursor()
+    
+    try:
+        # Créer le schéma
+        cursor.execute("CREATE SCHEMA IF NOT EXISTS od_idm")
+        
+        # Créer chaque table avec CREATE TABLE IF NOT EXISTS
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS od_idm.oto_idm_user (
+                id UUID PRIMARY KEY,
+                user_primary_email VARCHAR(100) UNIQUE NOT NULL,
+                ...
+            )
+        """)
+        
+        conn.commit()
+        print("OK - Tables créées")
+        
+    except Exception as e:
+        conn.rollback()
+        raise
+    finally:
+        cursor.close()
+        conn.close()
+
+- Exécute les commandes SQL CREATE TABLE
+- IF NOT EXISTS: Ne crée pas si la table existe déjà
+- Utilisé une seule fois pour initialiser la base
+
+───────────────────────────────────────────────────────────────────────────────
+FICHIER: init_user.py
+───────────────────────────────────────────────────────────────────────────────
+
+Script pour créer des utilisateurs par défaut.
+
+LIGNE 6-49: Fonction init_default_user()
+------------------------------------------
+def init_default_user():
+    """
+    Create default users if they don't exist.
+    """
+    try:
+        # Vérifier si l'utilisateur existe
+        user1 = get_user_by_email("faouadi@confoline.com")
+        if user1:
+            print("User already exists")
+        else:
+            # Créer l'utilisateur
+            hashed_password1 = hash_password("farouk123")
+            current_time = int(time.time())
+            create_user(
+                email="faouadi@confoline.com",
+                password=hashed_password1,
+                create_time=current_time,
+                update_time=current_time
+            )
+            print("User created")
+    except Exception as e:
+        print(f"Error: {e}")
+        raise
+
+- Crée des utilisateurs de test si ils n'existent pas
+- Utilise les fonctions helper pour interagir avec la base
+
+───────────────────────────────────────────────────────────────────────────────
+FICHIER: backend/venv/
+───────────────────────────────────────────────────────────────────────────────
+
+Le dossier venv/ contient l'environnement virtuel Python.
+
+STRUCTURE:
+----------
+venv/
+  Scripts/     # Scripts d'activation (activate.bat sur Windows)
+  Include/     # Headers C pour compilation
+  Lib/         # Bibliothèques Python installées
+  pyvenv.cfg   # Configuration de l'environnement virtuel
+
+UTILISATION:
+------------
+- Sur Windows: venv\Scripts\activate
+- Sur Linux/Mac: source venv/bin/activate
+- Active l'environnement virtuel isolé
+- Toutes les dépendances sont installées ici (pas globalement)
+
+================================================================================
+4. GESTION DES IDs (UUID vs AUTO-INCREMENT)
+================================================================================
+
+POURQUOI UUID AU LIEU D'AUTO-INCREMENT?
+----------------------------------------
+
+AUTO-INCREMENT (Integer):
+-------------------------
+- Avantages:
+  * Plus simple (la base génère automatiquement)
+  * Plus petit en taille (4-8 bytes)
+  * Plus rapide pour les index
+  
+- Inconvénients:
+  * Prévisible (1, 2, 3, ...)
+  * Problèmes de synchronisation entre bases
+  * Expose le nombre d'enregistrements
+
+UUID (Universally Unique Identifier):
+--------------------------------------
+- Avantages:
+  * Unique globalement (pas de collision)
+  * Non prévisible (sécurité)
+  * Pas de problème de synchronisation
+  * Ne révèle pas d'informations
+  
+- Inconvénients:
+  * Plus grand (16 bytes)
+  * Légèrement plus lent pour les index
+  * Génération manuelle nécessaire
+
+COMMENT ON GÉNÈRE LES UUID DANS CE PROJET:
+--------------------------------------------
+
+Dans vertica_helpers.py, on utilise:
+    import uuid
+    user_id = str(uuid.uuid4())
+
+- uuid.uuid4(): Génère un UUID aléatoire (version 4)
+- str(): Convertit en string pour stockage dans Vertica
+- Exemple: "550e8400-e29b-41d4-a716-446655440000"
+
+EXEMPLE D'UTILISATION:
+----------------------
+def create_user(...):
+    user_id = str(uuid.uuid4())  # Génère: "abc-123-def-456"
+    cursor.execute(
+        "INSERT INTO od_idm.oto_idm_user (id, ...) VALUES (%s, ...)",
+        (user_id, ...)
+    )
+
+POURQUOI PAS D'AUTO-INCREMENT DANS VERTICA?
+--------------------------------------------
+- Vertica supporte les séquences (équivalent auto-increment)
+- Mais UUID est plus adapté pour:
+  * Systèmes distribués
+  * Réplication de données
+  * Sécurité (non prévisible)
+  * Intégration avec d'autres systèmes
+
+================================================================================
+5. FLUX DE DONNÉES
+================================================================================
+
+FLUX LOGIN:
+-----------
+1. Client envoie POST /login avec {email, password}
+2. FastAPI valide avec LoginRequest (Pydantic)
+3. main.py appelle get_user_by_email(email)
+4. vertica_helpers.py exécute SQL: SELECT * FROM ... WHERE email = ...
+5. vertica_connection.py gère la connexion (context manager)
+6. Retourne un dictionnaire {'id': '...', 'email': '...', ...}
+7. main.py vérifie le mot de passe avec verify_password()
+8. Si succès: create_activity(user_id, "success")
+9. Retourne {"success": True, "user_id": "..."}
+
+FLUX FORGOT PASSWORD:
+---------------------
+1. Client envoie POST /forgot-password avec {email}
+2. FastAPI valide avec ForgotPasswordRequest (EmailStr)
+3. main.py appelle get_user_by_email(email)
+4. Si utilisateur existe:
+   a. Génère reset_key_base64 avec generate_reset_key_base64()
+   b. Supprime anciens liens expirés: delete_expired_reset_links()
+   c. Crée nouveau lien: create_reset_link()
+   d. Envoie email: send_password_reset_email()
+5. Retourne toujours succès (même si email n'existe pas)
+
+FLUX RESET PASSWORD:
+--------------------
+1. Client envoie POST /reset-password avec {token, new_password}
+2. FastAPI valide avec ResetPasswordRequest
+3. main.py cherche le lien: get_reset_link_by_key(token)
+4. Vérifie expiration: is_token_expired_unix()
+5. Récupère l'utilisateur: get_user_by_id(login_uuid)
+6. Encode nouveau mot de passe: hash_password(new_password)
+7. Met à jour: update_user_password()
+8. Crée historique: create_password_reset_entry()
+9. Crée audit: create_update_audit_entry()
+10. Retourne succès
+
+================================================================================
+6. AMÉLIORATIONS POSSIBLES
+================================================================================
+
+SÉCURITÉ:
+---------
+1. MOTS DE PASSE:
+   ❌ ACTUEL: Base64 (encodage réversible, PAS sécurisé)
+   ✅ AMÉLIORATION: Utiliser bcrypt ou argon2
+   
+   Code suggéré:
+   ```python
+   import bcrypt
+   
+   def hash_password(password: str) -> str:
+       salt = bcrypt.gensalt()
+       hashed = bcrypt.hashpw(password.encode('utf-8'), salt)
+       return hashed.decode('utf-8')
+   
+   def verify_password(plain: str, hashed: str) -> bool:
+       return bcrypt.checkpw(plain.encode('utf-8'), hashed.encode('utf-8'))
+   ```
+
+2. TOKENS:
+   ✅ ACTUEL: secrets.token_urlsafe() (bon)
+   ⚠️ AMÉLIORATION: Ajouter signature JWT pour vérifier l'intégrité
+
+3. CONNEXIONS:
+   ⚠️ ACTUEL: tlsmode='disable' (développement)
+   ✅ AMÉLIORATION: Activer TLS en production
+
+4. INJECTIONS SQL:
+   ✅ ACTUEL: Utilise %s (paramètres sécurisés)
+   ✅ BON: Continuer à utiliser des paramètres, jamais de f-strings avec SQL
+
+PERFORMANCE:
+------------
+1. POOL DE CONNEXIONS:
+   ❌ ACTUEL: Nouvelle connexion à chaque requête
+   ✅ AMÉLIORATION: Implémenter un pool de connexions
+   
+   Code suggéré:
+   ```python
+   from queue import Queue
+   
+   class ConnectionPool:
+       def __init__(self, size=10):
+           self.pool = Queue(maxsize=size)
+           for _ in range(size):
+               conn = vertica_python.connect(**VERTICA_CONFIG)
+               self.pool.put(conn)
+       
+       def get_connection(self):
+           return self.pool.get()
+       
+       def return_connection(self, conn):
+           self.pool.put(conn)
+   ```
+
+2. CACHE:
+   ❌ ACTUEL: Pas de cache
+   ✅ AMÉLIORATION: Cache Redis pour les requêtes fréquentes (ex: get_user_by_email)
+
+3. INDEX:
+   ✅ ACTUEL: Index sur user_primary_email, password_reset_key
+   ✅ BON: Continuer à ajouter des index sur les colonnes fréquemment recherchées
+
+STRUCTURE:
+----------
+1. SÉPARATION DES CONCERNS:
+   ⚠️ ACTUEL: Logique métier dans main.py
+   ✅ AMÉLIORATION: Créer un dossier services/ pour la logique métier
+   
+   Structure suggérée:
+   ```
+   backend/
+     services/
+       auth_service.py      # Logique login
+       password_service.py  # Logique reset password
+     repositories/
+       user_repository.py   # Toutes les fonctions get_user_*
+   ```
+
+2. GESTION D'ERREURS:
+   ⚠️ ACTUEL: Exceptions génériques
+   ✅ AMÉLIORATION: Exceptions personnalisées
+   
+   Code suggéré:
+   ```python
+   class UserNotFoundError(Exception):
+       pass
+   
+   class InvalidTokenError(Exception):
+       pass
+   ```
+
+3. LOGGING:
+   ❌ ACTUEL: print() pour les erreurs
+   ✅ AMÉLIORATION: Utiliser le module logging
+   
+   Code suggéré:
+   ```python
+   import logging
+   
+   logger = logging.getLogger(__name__)
+   logger.error(f"Error sending email: {e}")
+   ```
+
+VALIDATION:
+-----------
+1. MOTS DE PASSE:
+   ❌ ACTUEL: Pas de validation de force
+   ✅ AMÉLIORATION: Valider longueur, complexité
+   
+   Code suggéré:
+   ```python
+   def validate_password(password: str) -> bool:
+       if len(password) < 8:
+           return False
+       if not any(c.isupper() for c in password):
+           return False
+       if not any(c.isdigit() for c in password):
+           return False
+       return True
+   ```
+
+2. EMAIL:
+   ✅ ACTUEL: EmailStr de Pydantic (bon)
+   ✅ BON: Continuer
+
+TESTS:
+------
+❌ ACTUEL: Pas de tests
+✅ AMÉLIORATION: Ajouter des tests unitaires et d'intégration
+
+Code suggéré:
+```python
+# tests/test_auth.py
+def test_login_success():
+    user = create_test_user()
+    response = client.post("/login", json={
+        "email": user["email"],
+        "password": "test123"
+    })
+    assert response.status_code == 200
+    assert response.json()["success"] == True
+```
+
+DOCUMENTATION:
+--------------
+✅ ACTUEL: Ce fichier d'explication
+✅ BON: Continuer à documenter
+
+⚠️ AMÉLIORATION: Ajouter des docstrings dans le code avec exemples
+
+CONFIGURATION:
+--------------
+1. ENVIRONNEMENT:
+   ⚠️ ACTUEL: .env pour tout
+   ✅ AMÉLIORATION: Séparer .env.development, .env.production
+
+2. VALIDATION:
+   ✅ AMÉLIORATION: Utiliser pydantic-settings pour valider la configuration
+   
+   Code suggéré:
+   ```python
+   from pydantic_settings import BaseSettings
+   
+   class Settings(BaseSettings):
+       database_url: str
+       smtp_host: str
+       smtp_port: int = 587
+       
+       class Config:
+           env_file = ".env"
+   
+   settings = Settings()
+   ```
+
+================================================================================
+7. CONCLUSION
+================================================================================
+
+ARCHITECTURE CHOISIE:
+---------------------
+- FastAPI: Framework moderne et performant
+- Vertica: Base de données analytique
+- SQL brut: Contrôle total, compatibilité native
+- UUID: Sécurité et unicité globale
+- Context manager: Gestion automatique des transactions
+- Helpers: Réutilisabilité et maintenabilité
+
+POURQUOI CETTE ARCHITECTURE:
+----------------------------
+1. Compatibilité Vertica: SQL brut fonctionne mieux que ORM
+2. Performance: Pas de surcharge ORM
+3. Simplicité: Code direct et facile à comprendre
+4. Maintenabilité: Fonctions helper réutilisables
+5. Sécurité: Paramètres SQL sécurisés, tokens aléatoires
+
+POINTS FORTS:
+-------------
+✅ Architecture claire et modulaire
+✅ Séparation des responsabilités
+✅ Gestion automatique des transactions
+✅ Validation des données avec Pydantic
+✅ Code réutilisable avec helpers
+
+POINTS À AMÉLIORER:
+-------------------
+⚠️ Sécurité des mots de passe (Base64 → bcrypt)
+⚠️ Pool de connexions pour performance
+⚠️ Logging structuré
+⚠️ Tests unitaires
+⚠️ Validation de force des mots de passe
+
+Cette architecture est solide pour un projet utilisant Vertica et offre une
+bonne base pour des améliorations futures.
+
+================================================================================
+FIN DU DOCUMENT
+================================================================================
